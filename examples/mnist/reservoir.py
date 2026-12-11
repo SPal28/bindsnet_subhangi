@@ -336,6 +336,7 @@ torch.save(
 
 print("Saved initial weights:", initial_weights_path)
 
+network.learning = False
 
 # --------------------------------------------------
 # 9. Evaluate the untrained network
@@ -382,9 +383,8 @@ def evaluate_baseline(dataloader, max_examples):
         # No clamp or unclamp arguments are supplied.
         # learning=False prevents STDP weight updates.
         network.run(
-            inputs={"I": datum},
-            time=time,
-            learning=False
+        inputs={"I": datum},
+        time=time
         )
 
         # Retrieve output spikes for this image.
