@@ -1,9 +1,10 @@
+
 import argparse
 import os
 import csv
 
 import matplotlib
-matplotlib.use("Agg")  # Save plots on the HPC without a display
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -336,7 +337,9 @@ torch.save(
 
 print("Saved initial weights:", initial_weights_path)
 
-network.learning = False
+# Keep a separate copy of the reservoir-to-output weights.
+initial_RO_weights = C3_w.detach().cpu().clone()
+
 
 # --------------------------------------------------
 # 9. Evaluate the untrained network
@@ -344,9 +347,8 @@ network.learning = False
 
 def evaluate_baseline(dataloader, max_examples):
     """
-    Evaluate the network without clamping and without learning.
+    Evaluate the network without clamping or learning.
 
-    The network weights must remain unchanged during this function.
     Predictions are made using the output neuron's spike counts.
     """
 
@@ -354,8 +356,6 @@ def evaluate_baseline(dataloader, max_examples):
     true_labels = []
     output_spike_counts = []
     no_spike_images = 0
-
-    network.eval() if hasattr(network, "eval") else None
 
     progress = tqdm(
         enumerate(dataloader),
@@ -379,12 +379,12 @@ def evaluate_baseline(dataloader, max_examples):
 
         true_label = data_point["label"].item()
 
-        # IMPORTANT:
         # No clamp or unclamp arguments are supplied.
-        # learning=False prevents STDP weight updates.
+        # We also do not pass learning=False here because this causes
+        # a duplicate learning argument in our custom BindsNET version.
         network.run(
-        inputs={"I": datum},
-        time=time
+            inputs={"I": datum},
+            time=time
         )
 
         # Retrieve output spikes for this image.
@@ -428,7 +428,13 @@ def evaluate_baseline(dataloader, max_examples):
     true_labels = np.array(true_labels)
     output_spike_counts = np.array(output_spike_counts)
 
+    if len(predictions) == 0:
+        raise RuntimeError(
+            "No test images were evaluated. Check baseline_examples."
+        )
+
     accuracy = np.mean(predictions == true_labels) * 100
+
     no_spike_percentage = (
         no_spike_images / len(predictions)
     ) * 100
@@ -442,17 +448,42 @@ def evaluate_baseline(dataloader, max_examples):
     )
 
 
-# Evaluate all requested test images.
-(
-    baseline_accuracy,
-    predictions,
-    true_labels,
-    output_spike_counts,
-    no_spike_percentage
-) = evaluate_baseline(
-    test_dataloader,
-    baseline_examples
+# Temporarily disable the PostPre learning rule for baseline testing.
+# Restore it afterward for the later supervised-training stage.
+original_learning_rule = RO_weight_feature.learning_rule
+
+try:
+    RO_weight_feature.learning_rule = None
+
+    (
+        baseline_accuracy,
+        predictions,
+        true_labels,
+        output_spike_counts,
+        no_spike_percentage
+    ) = evaluate_baseline(
+        test_dataloader,
+        baseline_examples
+    )
+
+finally:
+    RO_weight_feature.learning_rule = original_learning_rule
+
+
+# Verify that the reservoir-to-output weights did not change.
+final_RO_weights = C3_w.detach().cpu()
+
+weights_unchanged = torch.equal(
+    initial_RO_weights,
+    final_RO_weights
 )
+
+print("Output weights unchanged during baseline:", weights_unchanged)
+
+if not weights_unchanged:
+    raise RuntimeError(
+        "The reservoir-to-output weights changed during baseline testing."
+    )
 
 
 # --------------------------------------------------
@@ -504,6 +535,9 @@ with open(summary_path, "w") as summary_file:
     summary_file.write(
         f"Images with zero output spikes: {no_spike_percentage:.2f}%\n"
     )
+    summary_file.write(
+        f"Output weights unchanged: {weights_unchanged}\n"
+    )
 
 
 # --------------------------------------------------
@@ -540,7 +574,9 @@ print(
     f"Images with zero output spikes: "
     f"{no_spike_percentage:.2f}%"
 )
+print(f"Output weights unchanged: {weights_unchanged}")
 print(f"Predictions saved to: {results_path}")
 print(f"Summary saved to: {summary_path}")
 print(f"Dataset split saved to: {split_path}")
 print(f"Initial weights saved to: {initial_weights_path}")
+
