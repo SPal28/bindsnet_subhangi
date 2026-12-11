@@ -1,9 +1,9 @@
-
 import argparse
 import os
+import csv
 
 import matplotlib
-matplotlib.use("Agg")  # Allows plots to be saved on the HPC without a display
+matplotlib.use("Agg")  # Save plots on the HPC without a display
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -24,26 +24,19 @@ from bindsnet.network.topology import MulticompartmentConnection
 # 1. Command-line arguments
 # --------------------------------------------------
 
-job_id = os.environ.get("SLURM_JOB_ID", "local")
-
-parser = argparse.ArgumentParser()
+parser = argparse.ArgumentParser(
+    description="Create MNIST splits and measure the untrained SNN baseline."
+)
 
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--n_neurons", type=int, default=100)
-parser.add_argument("--n_epochs", type=int, default=1)
-parser.add_argument("--examples", type=int, default=10000)
 parser.add_argument("--n_workers", type=int, default=0)
 parser.add_argument("--time", type=int, default=250)
 parser.add_argument("--dt", type=float, default=1.0)
 parser.add_argument("--intensity", type=float, default=64)
-parser.add_argument("--progress_interval", type=int, default=10)
-parser.add_argument("--update_interval", type=int, default=250)
-parser.add_argument(
-    "--block_size",
-    type=int,
-    default=1000,
-    help="Images per graph-saving block"
-)
+parser.add_argument("--baseline_examples", type=int, default=10000)
+parser.add_argument("--validation_size", type=int, default=5000)
+
 parser.add_argument("--gpu", dest="gpu", action="store_true")
 parser.set_defaults(gpu=False)
 
@@ -51,16 +44,15 @@ args = parser.parse_args()
 
 seed = args.seed
 n_neurons = args.n_neurons
-n_epochs = args.n_epochs
-examples = args.examples
 n_workers = args.n_workers
 time = args.time
 dt = args.dt
 intensity = args.intensity
-progress_interval = args.progress_interval
-update_interval = args.update_interval
-block_size = args.block_size
+baseline_examples = args.baseline_examples
+validation_size = args.validation_size
 gpu = args.gpu
+
+job_id = os.environ.get("SLURM_JOB_ID", "local")
 
 
 # --------------------------------------------------
@@ -69,7 +61,9 @@ gpu = args.gpu
 
 np.random.seed(seed)
 torch.manual_seed(seed)
-torch.cuda.manual_seed_all(seed)
+
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(seed)
 
 device = torch.device(
     "cuda" if torch.cuda.is_available() and gpu else "cpu"
@@ -80,7 +74,6 @@ if device.type == "cuda":
 else:
     gpu = False
 
-# Respect SLURM CPU allocation
 slurm_cpus = os.environ.get("SLURM_CPUS_PER_TASK")
 
 if slurm_cpus is not None:
@@ -88,20 +81,118 @@ if slurm_cpus is not None:
 else:
     torch.set_num_threads(max(1, (os.cpu_count() or 2) - 1))
 
-print("Running on Device =", device)
+print("Running on device:", device)
 
 
 # --------------------------------------------------
-# 3. Build network
+# 3. Create output directories
+# --------------------------------------------------
+
+output_dir = (
+    "/cluster/home/spal02/bindsnet_graphs/baseline/"
+)
+
+os.makedirs(output_dir, exist_ok=True)
+
+print("Saving baseline results to:", output_dir)
+
+
+# --------------------------------------------------
+# 4. Load MNIST datasets
+# --------------------------------------------------
+
+mnist_root = os.path.join("..", "..", "data", "MNIST")
+
+transform = transforms.Compose([
+    transforms.ToTensor(),
+    transforms.Lambda(lambda x: x * intensity)
+])
+
+encoder = PoissonEncoder(time=time, dt=dt)
+
+# Official MNIST training set: 60,000 images.
+full_train_dataset = MNIST(
+    encoder,
+    None,
+    root=mnist_root,
+    download=True,
+    train=True,
+    transform=transform
+)
+
+# Official MNIST testing set: 10,000 images.
+test_dataset = MNIST(
+    encoder,
+    None,
+    root=mnist_root,
+    download=True,
+    train=False,
+    transform=transform
+)
+
+# Reserve part of the official training set for validation.
+if validation_size <= 0 or validation_size >= len(full_train_dataset):
+    raise ValueError(
+        "validation_size must be between 1 and 59,999."
+    )
+
+train_size = len(full_train_dataset) - validation_size
+
+split_generator = torch.Generator().manual_seed(seed)
+
+train_dataset, validation_dataset = torch.utils.data.random_split(
+    full_train_dataset,
+    [train_size, validation_size],
+    generator=split_generator
+)
+
+print("\nDataset split:")
+print("Training images:", len(train_dataset))
+print("Validation images:", len(validation_dataset))
+print("Testing images:", len(test_dataset))
+
+# Save the exact split indices so the same split can be reused later.
+split_path = os.path.join(
+    output_dir,
+    f"mnist_split_seed_{seed}.pt"
+)
+
+torch.save(
+    {
+        "seed": seed,
+        "train_indices": train_dataset.indices,
+        "validation_indices": validation_dataset.indices
+    },
+    split_path
+)
+
+print("Saved dataset split:", split_path)
+
+# The testing DataLoader is not shuffled, so evaluation order is consistent.
+test_dataloader = torch.utils.data.DataLoader(
+    test_dataset,
+    batch_size=1,
+    shuffle=False,
+    num_workers=n_workers,
+    pin_memory=gpu
+)
+
+
+# --------------------------------------------------
+# 5. Build the existing SNN architecture
 # --------------------------------------------------
 
 network = Network(dt=dt)
 
-# Input layer: 784 neurons
-inpt = Input(784, shape=(1, 28, 28), traces=True)
+# Input layer: 784 neurons.
+inpt = Input(
+    784,
+    shape=(1, 28, 28),
+    traces=True
+)
 network.add_layer(inpt, name="I")
 
-# Reservoir layer
+# Reservoir layer.
 reservoir = LIFNodes(
     n_neurons,
     traces=True,
@@ -109,16 +200,20 @@ reservoir = LIFNodes(
 )
 network.add_layer(reservoir, name="R")
 
-# Output layer: 10 neurons representing digits 0-9
-output = LIFNodes(10, traces=True, thresh=-51)
+# Output layer: 10 neurons representing digits 0-9.
+output = LIFNodes(
+    10,
+    traces=True,
+    thresh=-51
+)
 network.add_layer(output, name="O")
 
 
 # --------------------------------------------------
-# 4. Build connections
+# 6. Build connections
 # --------------------------------------------------
 
-# Input -> Reservoir
+# Input -> Reservoir.
 C1_w = 0.5 * torch.randn(inpt.n, reservoir.n)
 
 IR_weight_feature = Weight(
@@ -134,7 +229,7 @@ C1 = MulticompartmentConnection(
 )
 
 
-# Reservoir -> Reservoir (recurrent)
+# Reservoir -> Reservoir (recurrent).
 C2_w = 0.5 * torch.randn(reservoir.n, reservoir.n)
 
 RR_weight_feature = Weight(
@@ -150,7 +245,7 @@ C2 = MulticompartmentConnection(
 )
 
 
-# Reservoir -> Output (with STDP)
+# Reservoir -> Output (STDP connection).
 C3_w = 0.5 * torch.rand(reservoir.n, output.n)
 
 RO_weight_feature = Weight(
@@ -158,7 +253,7 @@ RO_weight_feature = Weight(
     value=C3_w,
     learning_rule=PostPre,
     nu=(1e-2, 1e-2),
-    enforce_polarity=True,
+    enforce_polarity=True
 )
 
 C3 = MulticompartmentConnection(
@@ -169,7 +264,7 @@ C3 = MulticompartmentConnection(
 )
 
 
-# Output -> Output (recurrent inhibition)
+# Output -> Output (recurrent inhibition).
 inh = -5.0 * (
     torch.ones(output.n, output.n) - torch.eye(output.n)
 )
@@ -187,7 +282,7 @@ C4 = MulticompartmentConnection(
 )
 
 
-# Add connections to network
+# Add connections to network.
 network.add_connection(C1, source="I", target="R")
 network.add_connection(C2, source="R", target="R")
 network.add_connection(C3, source="R", target="O")
@@ -195,349 +290,257 @@ network.add_connection(C4, source="O", target="O")
 
 
 # --------------------------------------------------
-# 5. Set up spike monitors
+# 7. Set up spike monitors
 # --------------------------------------------------
 
-spikes = {}
+reservoir_monitor = Monitor(
+    reservoir,
+    ["s"],
+    time=time,
+    device=device
+)
 
-for layer_name in network.layers:
-    spikes[layer_name] = Monitor(
-        network.layers[layer_name],
-        ["s"],
-        time=time,
-        device=device
-    )
+output_monitor = Monitor(
+    output,
+    ["s"],
+    time=time,
+    device=device
+)
 
-    network.add_monitor(
-        spikes[layer_name],
-        name=f"{layer_name}_spikes"
-    )
+network.add_monitor(reservoir_monitor, name="R_spikes")
+network.add_monitor(output_monitor, name="O_spikes")
 
-
-# Move network to GPU if requested
 if gpu:
     network.to("cuda")
 
 
 # --------------------------------------------------
-# 6. Load MNIST training dataset
+# 8. Save initial weights
 # --------------------------------------------------
 
-dataset = MNIST(
-    PoissonEncoder(time=time, dt=dt),
-    None,
-    root=os.path.join("..", "..", "data", "MNIST"),
-    download=True,
-    train=True,
-    transform=transforms.Compose([
-        transforms.ToTensor(),
-        transforms.Lambda(lambda x: x * intensity)
-    ]),
+# These are the weights before any training.
+initial_weights_path = os.path.join(
+    output_dir,
+    f"initial_weights_seed_{seed}.pt"
 )
 
-dataloader = torch.utils.data.DataLoader(
-    dataset,
-    batch_size=1,
-    shuffle=False,
-    num_workers=n_workers,
-    pin_memory=gpu
+torch.save(
+    {
+        "IR": C1_w.detach().cpu(),
+        "RR": C2_w.detach().cpu(),
+        "RO": C3_w.detach().cpu(),
+        "O_inh": inh.detach().cpu()
+    },
+    initial_weights_path
 )
 
-
-# --------------------------------------------------
-# 7. Set up graph directories
-# --------------------------------------------------
-
-dir_res_spike = (
-    "/cluster/home/spal02/bindsnet_graphs/reservoirspiking/"
-)
-
-dir_out_spike = (
-    "/cluster/home/spal02/bindsnet_graphs/outputspiking/"
-)
-
-os.makedirs(dir_res_spike, exist_ok=True)
-os.makedirs(dir_out_spike, exist_ok=True)
+print("Saved initial weights:", initial_weights_path)
 
 
 # --------------------------------------------------
-# 8. Function to save reservoir and output spike graphs
+# 9. Evaluate the untrained network
 # --------------------------------------------------
 
-def save_spike_graphs(
-    reservoir_spikes,
-    output_spikes,
-    block_start,
-    completed_images,
-    block_number
-):
+def evaluate_baseline(dataloader, max_examples):
     """
-    Save reservoir and output spike raster plots
-    for the last image in a completed block.
+    Evaluate the network without clamping and without learning.
+
+    The network weights must remain unchanged during this function.
+    Predictions are made using the output neuron's spike counts.
     """
 
-    # Convert spike tensors to CPU arrays
-    res_spike_np = (
-        reservoir_spikes.detach().cpu().numpy()
+    predictions = []
+    true_labels = []
+    output_spike_counts = []
+    no_spike_images = 0
+
+    network.eval() if hasattr(network, "eval") else None
+
+    progress = tqdm(
+        enumerate(dataloader),
+        total=min(max_examples, len(dataloader)),
+        desc="Baseline testing"
     )
 
-    out_spike_np = (
-        output_spikes.detach().cpu().numpy()
-    )
+    for i, data_point in progress:
 
-    # ----------------------------------------------
-    # Reservoir Layer Spiking Raster Graph
-    # ----------------------------------------------
+        if i >= max_examples:
+            break
 
-    time_steps_idx, neuron_idx = np.where(res_spike_np > 0)
+        # Prepare the encoded image.
+        datum = data_point["encoded_image"].view(
+            int(time / dt),
+            1,
+            1,
+            28,
+            28
+        ).to(device)
 
-    plt.figure(figsize=(10, 4))
+        true_label = data_point["label"].item()
 
-    plt.scatter(
-        time_steps_idx,
-        neuron_idx,
-        s=1,
-        color="black"
-    )
-
-    plt.title(
-        f"Reservoir Spikes (Last Image in Block {block_number})\n"
-        f"Images {block_start}-{completed_images}"
-    )
-
-    plt.xlabel("Time (ms)")
-    plt.ylabel("Reservoir Neuron Index")
-
-    plt.xlim(0, time)
-    plt.ylim(-1, n_neurons)
-
-    plt.savefig(
-        os.path.join(
-            dir_res_spike,
-            f"reservoir_spikes_images_{block_start}_"
-            f"{completed_images}_job_{job_id}.png"
-        ),
-        dpi=300,
-        bbox_inches="tight"
-    )
-
-    plt.close()
-
-
-    # ----------------------------------------------
-    # Output Layer Spiking Raster Graph
-    # ----------------------------------------------
-
-    time_steps_out, neuron_out = np.where(out_spike_np > 0)
-
-    plt.figure(figsize=(10, 3))
-
-    plt.scatter(
-        time_steps_out,
-        neuron_out,
-        s=5,
-        color="red"
-    )
-
-    plt.title(
-        f"Output Spikes (Last Image in Block {block_number})\n"
-        f"Images {block_start}-{completed_images}"
-    )
-
-    plt.xlabel("Time (ms)")
-    plt.ylabel("Output Neuron Index")
-
-    plt.xlim(0, time)
-    plt.ylim(-1, 10)
-    plt.yticks(range(10))
-
-    plt.savefig(
-        os.path.join(
-            dir_out_spike,
-            f"output_spikes_images_{block_start}_"
-            f"{completed_images}_job_{job_id}.png"
-        ),
-        dpi=300,
-        bbox_inches="tight"
-    )
-
-    plt.close()
-
-    print(
-        f"Saved spike graphs for images "
-        f"{block_start}-{completed_images}"
-    )
-
-
-# --------------------------------------------------
-# 9. Run network with supervised output clamping
-# --------------------------------------------------
-
-pbar = tqdm(enumerate(dataloader), total=examples)
-
-processed_images = 0
-
-# Keep the most recent image's spikes so we can save
-# a graph for a final incomplete block.
-last_reservoir_spikes = None
-last_output_spikes = None
-
-for i, dataPoint in pbar:
-
-    if i >= examples:
-        break
-
-    # ----------------------------------------------
-    # Prepare encoded MNIST image
-    # ----------------------------------------------
-
-    datum = dataPoint["encoded_image"].view(
-        int(time / dt),
-        1,
-        1,
-        28,
-        28
-    ).to(device)
-
-    true_label = dataPoint["label"].item()
-
-
-    # ----------------------------------------------
-    # Create output clamping masks
-    # ----------------------------------------------
-
-    clamp_mask = torch.zeros(
-        output.n,
-        dtype=torch.bool,
-        device=device
-    )
-
-    unclamp_mask = torch.ones(
-        output.n,
-        dtype=torch.bool,
-        device=device
-    )
-
-    # Allow ONLY the correct output neuron to spike
-    clamp_mask[true_label] = True
-
-    # Prevent all other output neurons from spiking
-    unclamp_mask[true_label] = False
-
-
-    # ----------------------------------------------
-    # Run network with supervised output clamping
-    # ----------------------------------------------
-
-    network.run(
-        inputs={"I": datum},
-        time=time,
-        clamp={"O": clamp_mask},
-        unclamp={"O": unclamp_mask}
-    )
-
-
-    # ----------------------------------------------
-    # Retrieve reservoir and output spikes
-    # ----------------------------------------------
-
-    reservoir_spikes = (
-        spikes["R"].get("s").squeeze(1)
-    )
-
-    output_spikes = (
-        spikes["O"].get("s").squeeze(1)
-    )
-
-
-    # Save a copy of the current image's spike data.
-    # This is used for the final incomplete block.
-    last_reservoir_spikes = reservoir_spikes.detach().clone()
-    last_output_spikes = output_spikes.detach().clone()
-
-
-    # ----------------------------------------------
-    # Verify output clamping for first 5 images
-    # ----------------------------------------------
-
-    correct_neuron_spikes = output_spikes[:, true_label]
-
-    other_neuron_spikes = output_spikes[
-        :,
-        torch.arange(10, device=device) != true_label
-    ]
-
-    if i < 5:
-
-        print(f"\nImage {i}, True Label: {true_label}")
-
-        print(
-            "Correct neuron spiked at every timestep:",
-            torch.all(correct_neuron_spikes > 0).item()
+        # IMPORTANT:
+        # No clamp or unclamp arguments are supplied.
+        # learning=False prevents STDP weight updates.
+        network.run(
+            inputs={"I": datum},
+            time=time,
+            learning=False
         )
 
-        print(
-            "Other neurons remained silent:",
-            torch.all(other_neuron_spikes == 0).item()
+        # Retrieve output spikes for this image.
+        output_spikes = output_monitor.get("s")
+
+        # Sum spikes across time for each output neuron.
+        spike_counts = (
+            output_spikes.sum(dim=0).squeeze(0)
         )
 
+        # Predict the digit with the most output spikes.
+        predicted_label = torch.argmax(spike_counts).item()
 
-    # ----------------------------------------------
-    # Save graphs at the end of each block
-    # ----------------------------------------------
+        if spike_counts.sum().item() == 0:
+            no_spike_images += 1
 
-    processed_images = i + 1
-
-    if processed_images % block_size == 0:
-
-        completed_images = processed_images
-
-        block_number = completed_images // block_size
-
-        block_start = completed_images - block_size + 1
-
-        save_spike_graphs(
-            reservoir_spikes,
-            output_spikes,
-            block_start,
-            completed_images,
-            block_number
+        predictions.append(predicted_label)
+        true_labels.append(true_label)
+        output_spike_counts.append(
+            spike_counts.detach().cpu().numpy()
         )
 
+        # Clear recorded spikes before the next image.
+        output_monitor.reset_state_variables()
+        reservoir_monitor.reset_state_variables()
 
-    # Reset network state before processing next image
-    network.reset_state_variables()
+        # Reset neural activity, but do not change weights.
+        network.reset_state_variables()
+
+        # Update progress.
+        if (i + 1) % 100 == 0:
+            current_accuracy = np.mean(
+                np.array(predictions) == np.array(true_labels)
+            ) * 100
+
+            progress.set_postfix(
+                accuracy=f"{current_accuracy:.2f}%"
+            )
+
+    predictions = np.array(predictions)
+    true_labels = np.array(true_labels)
+    output_spike_counts = np.array(output_spike_counts)
+
+    accuracy = np.mean(predictions == true_labels) * 100
+    no_spike_percentage = (
+        no_spike_images / len(predictions)
+    ) * 100
+
+    return (
+        accuracy,
+        predictions,
+        true_labels,
+        output_spike_counts,
+        no_spike_percentage
+    )
+
+
+# Evaluate all requested test images.
+(
+    baseline_accuracy,
+    predictions,
+    true_labels,
+    output_spike_counts,
+    no_spike_percentage
+) = evaluate_baseline(
+    test_dataloader,
+    baseline_examples
+)
 
 
 # --------------------------------------------------
-# 10. Save graphs for final incomplete block
+# 10. Save baseline results
 # --------------------------------------------------
 
-if (
-    processed_images > 0
-    and processed_images % block_size != 0
-):
+results_path = os.path.join(
+    output_dir,
+    f"baseline_results_seed_{seed}.csv"
+)
 
-    completed_images = processed_images
+with open(results_path, "w", newline="") as csv_file:
+    writer = csv.writer(csv_file)
 
-    block_number = (completed_images - 1) // block_size + 1
+    writer.writerow([
+        "image_index",
+        "true_label",
+        "predicted_label",
+        "correct"
+    ])
 
-    block_start = ((completed_images - 1) // block_size) * block_size + 1
+    for i, (true_label, predicted_label) in enumerate(
+        zip(true_labels, predictions)
+    ):
+        writer.writerow([
+            i,
+            int(true_label),
+            int(predicted_label),
+            int(true_label == predicted_label)
+        ])
 
-    save_spike_graphs(
-        last_reservoir_spikes,
-        last_output_spikes,
-        block_start,
-        completed_images,
-        block_number
+
+# Save the baseline summary.
+summary_path = os.path.join(
+    output_dir,
+    f"baseline_summary_seed_{seed}.txt"
+)
+
+with open(summary_path, "w") as summary_file:
+    summary_file.write("MNIST SNN BASELINE RESULTS\n")
+    summary_file.write("-------------------------\n")
+    summary_file.write(f"Seed: {seed}\n")
+    summary_file.write(f"Training images: {len(train_dataset)}\n")
+    summary_file.write(f"Validation images: {len(validation_dataset)}\n")
+    summary_file.write(f"Testing images evaluated: {len(predictions)}\n")
+    summary_file.write(
+        f"Baseline accuracy: {baseline_accuracy:.2f}%\n"
+    )
+    summary_file.write(
+        f"Images with zero output spikes: {no_spike_percentage:.2f}%\n"
     )
 
 
 # --------------------------------------------------
-# 11. Finish
+# 11. Plot baseline accuracy summary
 # --------------------------------------------------
 
-print("\nSupervised clamping run completed successfully!")
-print(f"Total images processed: {processed_images}")
-print(f"Reservoir spike graphs saved in: {dir_res_spike}")
-print(f"Output spike graphs saved in: {dir_out_spike}")
+plt.figure(figsize=(6, 4))
+
+plt.bar(
+    ["Untrained baseline"],
+    [baseline_accuracy]
+)
+
+plt.ylabel("Accuracy (%)")
+plt.ylim(0, 100)
+plt.title("MNIST SNN Baseline Accuracy")
+
+plt.savefig(
+    os.path.join(output_dir, f"baseline_accuracy_seed_{seed}.png"),
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.close()
+
+
+# --------------------------------------------------
+# 12. Finish
+# --------------------------------------------------
+
+print("\nBaseline evaluation completed!")
+print(f"Baseline accuracy: {baseline_accuracy:.2f}%")
+print(
+    f"Images with zero output spikes: "
+    f"{no_spike_percentage:.2f}%"
+)
+print(f"Predictions saved to: {results_path}")
+print(f"Summary saved to: {summary_path}")
+print(f"Dataset split saved to: {split_path}")
+print(f"Initial weights saved to: {initial_weights_path}")
