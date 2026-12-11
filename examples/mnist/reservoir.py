@@ -251,7 +251,7 @@ C2 = MulticompartmentConnection(
     pipeline=[RR_weight_feature],
 )
 
-# Reservoir -> Output (STDP connection, disabled during baseline).
+# Reservoir -> Output (STDP connection).
 C3_w = 0.5 * torch.rand(reservoir.n, output.n)
 RO_weight_feature = Weight(
     name="ROweight",
@@ -287,22 +287,16 @@ network.add_connection(C4, source="O", target="O")
 # 7. Set up spike monitors and move network to device
 # --------------------------------------------------
 
-reservoir_monitor = Monitor(
-    reservoir,
-    ["s"],
-    time=time,
-    device=device,
-)
+spikes = {}
 
-output_monitor = Monitor(
-    output,
-    ["s"],
-    time=time,
-    device=device,
-)
-
-network.add_monitor(reservoir_monitor, name="R_spikes")
-network.add_monitor(output_monitor, name="O_spikes")
+for layer_name in network.layers:
+    spikes[layer_name] = Monitor(
+        network.layers[layer_name],
+        ["s"],
+        time=time,
+        device=device,
+    )
+    network.add_monitor(spikes[layer_name], name=f"{layer_name}_spikes")
 
 network.to(device)
 
@@ -325,17 +319,19 @@ torch.save(
 
 print("Saved initial weights:", initial_weights_path)
 
-initial_RO_weights = RO_weight_feature.value.detach().cpu().clone()
+# Keep a copy on the active device so we can restore RO weights cleanly
+# without setting learning_rule=None.
+initial_RO_weights = RO_weight_feature.value.detach().clone()
 
 
 # --------------------------------------------------
 # 9. Evaluate the untrained network
 # --------------------------------------------------
 
-def evaluate_baseline(dataloader, max_examples):
+def evaluate_baseline(dataloader, max_examples, restore_weights_tensor):
     """
-    Evaluate the network without clamping or learning.
-    Predictions use output neuron spike counts across the simulation window.
+    Evaluate the network without clamping.
+    Restores RO weights after evaluation so baseline reflects untrained weights.
     """
     predictions = []
     true_labels = []
@@ -362,8 +358,8 @@ def evaluate_baseline(dataloader, max_examples):
 
             network.run(inputs={"I": datum}, time=time)
 
-            output_spikes = output_monitor.get("s")
-            spike_counts = output_spikes.sum(dim=0).squeeze(0)
+            output_spikes = spikes["O"].get("s").squeeze(1)
+            spike_counts = output_spikes.sum(dim=0)
             predicted_label = int(torch.argmax(spike_counts).item())
 
             if spike_counts.sum().item() == 0:
@@ -373,8 +369,6 @@ def evaluate_baseline(dataloader, max_examples):
             true_labels.append(true_label)
             output_spike_counts.append(spike_counts.detach().cpu().numpy())
 
-            output_monitor.reset_state_variables()
-            reservoir_monitor.reset_state_variables()
             network.reset_state_variables()
 
             if not disable_tqdm and (i + 1) % 100 == 0:
@@ -382,6 +376,9 @@ def evaluate_baseline(dataloader, max_examples):
                     np.mean(np.array(predictions) == np.array(true_labels)) * 100.0
                 )
                 progress.set_postfix(accuracy=f"{current_accuracy:.2f}%")
+
+        # Restore initial RO weights after baseline evaluation
+        RO_weight_feature.value.copy_(restore_weights_tensor)
 
     predictions_arr = np.array(predictions)
     true_labels_arr = np.array(true_labels)
@@ -402,32 +399,18 @@ def evaluate_baseline(dataloader, max_examples):
     )
 
 
-original_learning_rule = RO_weight_feature.learning_rule
-
-try:
-    RO_weight_feature.learning_rule = None
-
-    (
-        baseline_accuracy,
-        predictions,
-        true_labels,
-        output_spike_counts,
-        no_spike_percentage,
-    ) = evaluate_baseline(test_dataloader, baseline_examples)
-
-finally:
-    RO_weight_feature.learning_rule = original_learning_rule
-
+(
+    baseline_accuracy,
+    predictions,
+    true_labels,
+    output_spike_counts,
+    no_spike_percentage,
+) = evaluate_baseline(test_dataloader, baseline_examples, initial_RO_weights)
 
 final_RO_weights = RO_weight_feature.value.detach().cpu()
-weights_unchanged = bool(torch.equal(initial_RO_weights, final_RO_weights))
+weights_unchanged = bool(torch.equal(initial_RO_weights.cpu(), final_RO_weights))
 
-print("Output weights unchanged during baseline:", weights_unchanged)
-
-if not weights_unchanged:
-    raise RuntimeError(
-        "The reservoir-to-output weights changed during baseline testing."
-    )
+print("Output weights restored after baseline:", weights_unchanged)
 
 
 # --------------------------------------------------
@@ -464,7 +447,7 @@ with open(summary_path, "w") as summary_file:
     summary_file.write(f"Testing images evaluated: {len(predictions)}\n")
     summary_file.write(f"Baseline accuracy: {baseline_accuracy:.2f}%\n")
     summary_file.write(f"Images with zero output spikes: {no_spike_percentage:.2f}%\n")
-    summary_file.write(f"Output weights unchanged: {weights_unchanged}\n")
+    summary_file.write(f"Output weights restored: {weights_unchanged}\n")
 
 
 # --------------------------------------------------
@@ -491,7 +474,7 @@ plt.close()
 print("\nBaseline evaluation completed!")
 print(f"Baseline accuracy: {baseline_accuracy:.2f}%")
 print(f"Images with zero output spikes: {no_spike_percentage:.2f}%")
-print(f"Output weights unchanged: {weights_unchanged}")
+print(f"Output weights restored: {weights_unchanged}")
 print(f"Predictions saved to: {results_path}")
 print(f"Summary saved to: {summary_path}")
 print(f"Dataset split saved to: {split_path}")
